@@ -41,13 +41,29 @@ cd /volume1/shared
 
 ## Commands
 
-### `scan <path> [-o report.tsv]`
+### `scan <path> [-o report.tsv] [--exclude PATTERN ...] [--xdev]`
 
-Walks `<path>` and records, per entry: type (file/dir/symlink), octal mode,
-uid/user, gid/group, size, and symlink target. Output is a small TSV with a
-header (`root`, `host`, `generated`) followed by one sorted line per entry
-(paths are relative to `<path>`, so reports are portable between NAS
-units with different mount points).
+Walks `<path>` and records, per entry: type (file/dir/symlink/device/socket/
+fifo), octal mode (including setuid/setgid/sticky bits), uid/user, gid/group,
+size, and symlink target. Output is a small TSV with a header (`root`,
+`host`, `generated`) followed by one sorted line per entry (paths are
+relative to `<path>`, so reports are portable between NAS units with
+different mount points).
+
+`<path>` isn't limited to data shares — you can scan system/root paths too,
+e.g. `scan /` or `scan /etc`:
+
+- Run as **root** (`sudo`) for a complete, accurate capture — as a regular
+  user, restricted/root-owned entries (typical under `/etc`, `/usr`, service
+  home directories) are skipped and a warning is printed with the count.
+- `/proc`, `/sys`, `/dev` and `/run` are always pruned automatically — they
+  aren't real on-disk structure and walking them is slow/meaningless.
+- `--exclude PATTERN` (repeatable) prunes additional paths, relative to
+  `<path>` or absolute — e.g. `--exclude '@eaDir' --exclude '#recycle'` for
+  Synology's own housekeeping folders.
+- `--xdev` keeps the walk on a single filesystem, which is usually what you
+  want when scanning `/` so other mounted data volumes aren't swept in
+  unintentionally (scan those separately, deliberately).
 
 ### `diff <baseline.tsv> <current.tsv> [-o file] [--format text|html]`
 
@@ -78,7 +94,14 @@ so you aren't prompted file-by-file:
   grouped by identical `old -> new` change, e.g. "128 items: 644 root:root
   -> 640 root:users — apply to all?".
 - Type mismatches (file vs directory at the same path) are only reported;
-  they need manual judgement.
+  they need manual judgement. So are special files (block/char devices,
+  sockets, fifos) that are missing on the target — these aren't recreated
+  automatically, since "content" doesn't apply to them the way it does to
+  a regular file.
+
+When aligning system/root paths, run `align ... --apply` as **root**
+(`sudo`) too — `chmod`/`chown` on root-owned or other-user-owned entries
+will otherwise fail. A non-root apply run prints a warning up front.
 
 Options:
 

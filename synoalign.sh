@@ -4,7 +4,7 @@
 #             between two Synology NAS units.
 #
 # Usage:
-#   synoalign.sh scan  <path> [-o report.tsv]
+#   synoalign.sh scan  <path> [-o report.tsv] [--exclude PATTERN ...] [--xdev]
 #   synoalign.sh diff  <baseline.tsv> <current.tsv> [-o diff.tsv] [--format text|html]
 #   synoalign.sh align <baseline.tsv> <current.tsv> <target-root> [--apply] [--allow-delete] [--yes]
 #
@@ -18,6 +18,11 @@
 # align only ever touches structure/permissions/ownership. It never invents file
 # CONTENT: entries that are missing entirely on the target are reported with a
 # suggested rsync command instead of being silently skipped.
+#
+# Works on root/system paths too (e.g. "/" or "/etc"), not just data shares:
+# run as root/sudo for accurate ownership and to touch root-owned entries,
+# /proc, /sys, /dev and /run are always pruned automatically, and --exclude /
+# --xdev are available to keep a root scan scoped to what actually matters.
 
 set -euo pipefail
 
@@ -34,7 +39,10 @@ usage() {
 $SCRIPT_NAME - compare & realign filesystem structure/rights/owners between two Synology NAS
 
 Commands:
-  scan  <path> [-o file]                       capture tree/perms/owners under <path>
+  scan  <path> [-o file] [--exclude PATTERN ...] [--xdev]
+                                                capture tree/perms/owners under <path>
+                                                (works on system/root paths too, e.g. "/";
+                                                run as root/sudo for a complete capture)
   diff  <baseline.tsv> <current.tsv> [-o file] [--format text|html]
                                                 summarize differences between two scans
   align <baseline.tsv> <current.tsv> <target-root> [--apply] [--allow-delete] [--yes]
@@ -51,19 +59,31 @@ EOF
 
 scan_usage() {
   cat <<EOF
-Usage: $SCRIPT_NAME scan <path> [-o report.tsv]
+Usage: $SCRIPT_NAME scan <path> [-o report.tsv] [--exclude PATTERN ...] [--xdev]
 
 Walks <path> and records, for every entry: type, permission bits, uid/user,
 gid/group, size and (for symlinks) link target. Output is a sorted TSV with a
 small header. Write it to a file (-o) so it can be copied to the other NAS.
+
+To scan root/system paths (e.g. "/" or "/etc"), run this as root (or via
+sudo) so ownership and restrictive (700/600, root-owned) entries are read
+correctly. Virtual/pseudo mounts (/proc, /sys, /dev, /run) are always
+pruned automatically since they aren't real on-disk structure. Use
+--exclude to prune additional paths (repeatable, relative to <path> or
+absolute, e.g. --exclude '@eaDir' --exclude '#recycle'), and --xdev to
+stay on a single filesystem (recommended when scanning "/" so other
+mounted volumes aren't swept in unintentionally).
 EOF
 }
 
 cmd_scan() {
-  local root="" out=""
+  local root="" out="" xdev=0
+  local excludes=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
       -o|--output) out="$2"; shift 2 ;;
+      --exclude) excludes+=("$2"); shift 2 ;;
+      --xdev) xdev=1; shift ;;
       -h|--help) scan_usage; return 0 ;;
       *) root="$1"; shift ;;
     esac
@@ -75,28 +95,72 @@ cmd_scan() {
     return 1
   fi
   root="${root%/}"
+  [[ -z "$root" ]] && root="/"
   if [[ ! -d "$root" ]]; then
     echo "error: not a directory: $root" >&2
     return 1
   fi
 
-  local rootlen=${#root}
+  if [[ "$EUID" -ne 0 ]]; then
+    echo "warning: not running as root; restricted/root-owned entries may be skipped or mis-read. Re-run with sudo for a complete, accurate scan (especially on system paths)." >&2
+  fi
+
+  # prefix length to strip from find's full paths to get a report-relative path
+  local striplen
+  if [[ "$root" == "/" ]]; then striplen=1; else striplen=$(( ${#root} + 1 )); fi
+
   local dest="${out:-/dev/stdout}"
+
+  # join root + a relative subpath without doubling the slash when root is "/"
+  local root_prefix="$root/"
+  [[ "$root" == "/" ]] && root_prefix="/"
+
+  # always prune common Linux pseudo-filesystems; never meaningful on-disk structure
+  local prune_paths=("${root_prefix}proc" "${root_prefix}sys" "${root_prefix}dev" "${root_prefix}run")
+  local p
+  for p in "${excludes[@]}"; do
+    if [[ "$p" == /* ]]; then prune_paths+=("$p"); else prune_paths+=("${root_prefix}${p}"); fi
+  done
+
+  local find_args=("$root")
+  if [[ "$xdev" -eq 1 ]]; then find_args+=(-xdev); fi
+  local prune_expr=()
+  for p in "${prune_paths[@]}"; do prune_expr+=(-path "$p" -o); done
+  unset 'prune_expr[${#prune_expr[@]}-1]'   # drop trailing -o
+  find_args+=("(" "${prune_expr[@]}" ")" -prune -o -mindepth 1 -printf '%y\t%m\t%U\t%u\t%G\t%g\t%s\t%l\t%p\n')
+
+  local errfile
+  errfile=$(mktemp)
 
   {
     echo "$FORMAT_TAG"
     echo "#root=$root"
     echo "#host=$(hostname 2>/dev/null || echo unknown)"
     echo "#generated=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    find "$root" -mindepth 1 -printf '%y\t%m\t%U\t%u\t%G\t%g\t%s\t%l\t%p\n' \
-      | awk -F'\t' -v rootlen="$rootlen" '
+    set +o pipefail
+    find "${find_args[@]}" 2> "$errfile" \
+      | awk -F'\t' -v striplen="$striplen" '
           {
-            path = substr($9, rootlen + 2)
+            path = substr($9, striplen + 1)
             link = ($8 == "") ? "-" : $8
             printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", $1,$2,$3,$4,$5,$6,$7,link,path
           }' \
       | sort -t $'\t' -k9,9
+    set -o pipefail
   } > "$dest"
+
+  local denied
+  denied=$(grep -c 'Permission denied' "$errfile" || true)
+  if [[ "$denied" -gt 0 ]]; then
+    echo "warning: $denied path(s) skipped due to permission denied (run as root/sudo for a complete scan)" >&2
+  fi
+  local other_errs
+  other_errs=$(grep -vc 'Permission denied' "$errfile" || true)
+  if [[ "$other_errs" -gt 0 ]]; then
+    echo "warning: find reported $other_errs other error(s), see below:" >&2
+    grep -v 'Permission denied' "$errfile" >&2 || true
+  fi
+  rm -f "$errfile"
 
   if [[ -n "$out" ]]; then
     local n
@@ -353,10 +417,16 @@ create_subtree() {
       if [[ "$ALIGN_APPLY" -eq 1 ]]; then ln -sf -- "${R_LINK[$bkey]}" "$full"; fi
       log_action "ln -s ${R_LINK[$bkey]} -- $full"
       ;;
-    f|*)
+    f)
       echo "  MANUAL: $path is missing content, suggest:" >&2
       echo "    rsync -aHAX --relative \"${R_ROOT[B]:-<new-nas-root>}/./$path\" \"$TARGET_ROOT/\"" >&2
       log_action "MANUAL-COPY-NEEDED -- $full"
+      return
+      ;;
+    *)
+      echo "  MANUAL: $path is a special file (type=$type: block/char device, socket, or fifo)." >&2
+      echo "    Not auto-created; recreate manually (mknod/systemd) as root if actually needed." >&2
+      log_action "MANUAL-SPECIAL-FILE type=$type -- $full"
       return
       ;;
   esac
@@ -395,11 +465,15 @@ cmd_align() {
   [[ -z "$baseline" || -z "$current" || -z "$target" ]] && { align_usage; return 1; }
   [[ -d "$target" ]] || { echo "error: not a directory: $target" >&2; return 1; }
   TARGET_ROOT="${target%/}"
+  [[ -z "$TARGET_ROOT" ]] && TARGET_ROOT="/"
 
   if [[ "$ALIGN_APPLY" -eq 0 ]]; then
     echo "*** DRY RUN *** (no changes will be made; pass --apply to actually align)" >&2
   else
     echo "*** APPLY MODE *** actions will be logged to $ALIGN_LOG" >&2
+    if [[ "$EUID" -ne 0 ]]; then
+      echo "warning: not running as root; chown/chmod on root-owned or other-user-owned entries will fail. Re-run with sudo when aligning system paths." >&2
+    fi
   fi
 
   load_report "$baseline" B
